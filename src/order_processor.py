@@ -25,194 +25,294 @@ def format_order_status(status_code: str) -> str:
     return labels.get(status_code, "Estado desconocido")
 
 
-def _calculate_shipping_and_tax(
-    subtotal,
-    total_weight,
-    item_count,
-    country,
-    express,
-    customer_tier,
-    coupon_code,
-    is_gift,
-):
-    """Calcula gastos de envio, recargos e impuestos a partir de multiples parametros."""
-    country_code = (country or "ES").upper()
-    free_shipping = False
+def _is_free_shipping(ctx: dict) -> bool:
+    eu_threshold = (
+        ctx["subtotal"] >= FREE_SHIPPING_THRESHOLD
+        and ctx["country"] in EU_COUNTRIES
+    )
 
-    if (
-        (subtotal >= FREE_SHIPPING_THRESHOLD and country_code in EU_COUNTRIES)
-        or (customer_tier == "vip" and subtotal >= 50.0 and not express)
-        or (coupon_code and coupon_code.upper() == "FREESHIP" and subtotal >= 30.0)
-    ):
-        free_shipping = True
+    vip_standard = (
+        ctx["customer_tier"] == "vip"
+        and ctx["subtotal"] >= 50.0
+        and not ctx["express"]
+    )
 
-    if free_shipping:
-        shipping_cost = 0.0
+    coupon = ctx["coupon_code"]
+    freeship_coupon = bool(
+        coupon
+        and coupon.upper() == "FREESHIP"
+        and ctx["subtotal"] >= 30.0
+    )
+
+    return eu_threshold or vip_standard or freeship_coupon
+
+
+def _base_shipping_rate(country_code: str, total_weight: float) -> float:
+    if country_code == "ES":
+        rates = (4.99, 7.99, 12.99)
+    elif country_code in EU_COUNTRIES:
+        rates = (9.99, 14.99, 22.99)
     else:
-        if country_code == "ES":
-            if total_weight <= 2.0:
-                shipping_cost = 4.99
-            elif total_weight <= 5.0:
-                shipping_cost = 7.99
-            else:
-                shipping_cost = 12.99
-        elif country_code in EU_COUNTRIES:
-            if total_weight <= 2.0:
-                shipping_cost = 9.99
-            elif total_weight <= 5.0:
-                shipping_cost = 14.99
-            else:
-                shipping_cost = 22.99
-        else:
-            if total_weight <= 2.0:
-                shipping_cost = 18.99
-            elif total_weight <= 5.0:
-                shipping_cost = 28.99
-            else:
-                shipping_cost = 39.99
+        rates = (18.99, 28.99, 39.99)
 
-    if express:
-        if country_code == "ES":
-            shipping_cost += EXPRESS_SURCHARGE
-        elif country_code in EU_COUNTRIES:
-            shipping_cost += EXPRESS_SURCHARGE + 5.0
-        else:
-            shipping_cost += EXPRESS_SURCHARGE + 15.0
+    if total_weight <= 2.0:
+        return rates[0]
 
-    if is_gift and item_count > 0:
-        shipping_cost += item_count * GIFT_WRAP_FEE_PER_ITEM
+    if total_weight <= 5.0:
+        return rates[1]
 
-    tax_rate = get_tax_rate(country_code)
-    tax = round(subtotal * tax_rate, 2)
+    return rates[2]
+
+
+def _express_surcharge(country_code: str) -> float:
+    if country_code == "ES":
+        return EXPRESS_SURCHARGE
+
+    if country_code in EU_COUNTRIES:
+        return EXPRESS_SURCHARGE + 5.0
+
+    return EXPRESS_SURCHARGE + 15.0
+
+
+def _calculate_shipping_and_tax(ctx: dict) -> tuple[float, float]:
+    shipping_cost = (
+        0.0
+        if _is_free_shipping(ctx)
+        else _base_shipping_rate(ctx["country"], ctx["total_weight"])
+    )
+
+    if ctx["express"]:
+        shipping_cost += _express_surcharge(ctx["country"])
+
+    if ctx["is_gift"] and ctx["item_count"] > 0:
+        shipping_cost += ctx["item_count"] * GIFT_WRAP_FEE_PER_ITEM
+
+    tax = round(ctx["subtotal"] * get_tax_rate(ctx["country"]), 2)
+
     return round(shipping_cost, 2), tax
+
+
+def _rejected_order(errors: list[str]) -> dict:
+    return {
+        "status": "REJECTED",
+        "errors": errors,
+        "subtotal": 0.0,
+        "discount": 0.0,
+        "shipping_cost": 0.0,
+        "tax": 0.0,
+        "total": 0.0,
+        "priority": "LOW",
+        "item_count": 0,
+        "status_label": format_order_status("REJECTED"),
+    }
+
+
+def _validate_item(item: dict | None) -> str | None:
+    if item is None:
+        return "Linea de pedido vacia."
+
+    sku = item.get("sku", "UNKNOWN")
+
+    if not item.get("active", True):
+        return f"Producto inactivo: {sku}."
+
+    qty = item.get("quantity", 0)
+    price = item.get("unit_price", -1.0)
+
+    if qty <= 0 or price < 0:
+        return f"Cantidad o precio invalido en {sku}."
+
+    stock = item.get("stock")
+
+    if stock is not None and qty > stock:
+        return f"Stock insuficiente para {sku}."
+
+    return None
+
+
+def _calculate_category_discount(
+    category: str,
+    qty: int,
+    line_total: float
+) -> float:
+    rule = CATEGORY_BULK_DISCOUNTS.get(category)
+
+    if not rule or qty < rule["min_qty"]:
+        return 0.0
+
+    extra = 0.05 if category == "books" and qty >= 10 else 0.0
+
+    return line_total * (rule["rate"] + extra)
+
+
+def _summarize_items(
+    items: list[dict],
+    strict_validation: bool = True
+) -> tuple[dict, list[str]]:
+    errors = []
+
+    summary = {
+        "subtotal": 0.0,
+        "category_discount": 0.0,
+        "total_weight": 0.0,
+        "item_count": 0,
+        "has_fragile": False,
+        "has_electronics": False,
+    }
+
+    for item in items or []:
+        error = _validate_item(item)
+
+        if error:
+            if strict_validation:
+                errors.append(error)
+            continue
+
+        qty = item["quantity"]
+        line_total = qty * item["unit_price"]
+        category = item.get("category", "other")
+
+        summary["subtotal"] += line_total
+        summary["item_count"] += qty
+        summary["total_weight"] += item.get("weight_kg", 0.5) * qty
+
+        summary["has_fragile"] = (
+            summary["has_fragile"] or bool(item.get("fragile"))
+        )
+
+        summary["has_electronics"] = (
+            summary["has_electronics"] or (category == "electronics")
+        )
+
+        summary["category_discount"] += _calculate_category_discount(
+            category, qty, line_total
+        )
+
+    return summary, errors
+
+def _calculate_loyalty_discount(customer: dict, summary: dict) -> float:
+    tier = customer.get("tier", "regular") if customer else "regular"
+    base_rate = LOYALTY_DISCOUNTS.get(tier, 0.0)
+    after_category = summary["subtotal"] - summary["category_discount"]
+
+    if tier == "vip":
+        vip_bonus = (
+            summary["subtotal"] >= 200.0
+            or (
+                customer.get("years_active", 0) >= 3
+                and summary["item_count"] >= 3
+            )
+        )
+
+        return after_category * (
+            base_rate + (0.03 if vip_bonus else 0.0)
+        )
+
+    if tier == "student":
+        if not customer.get("verified_student", False):
+            return 0.0
+
+        tech_bonus = (
+            summary["has_electronics"]
+            and summary["subtotal"] >= 150.0
+        )
+
+        return after_category * (
+            base_rate + (0.02 if tech_bonus else 0.0)
+        )
+
+    return 0.0
+
+
+def _calculate_coupon_discount(
+    customer: dict,
+    subtotal: float,
+    after_loyalty: float
+) -> float:
+    coupon_code = customer.get("coupon_code")
+
+    if not coupon_code:
+        return 0.0
+
+    normalized = coupon_code.upper()
+    coupon = COUPON_RULES.get(normalized)
+
+    if not coupon or subtotal < coupon["min_subtotal"]:
+        return 0.0
+
+    if coupon["type"] == "flat":
+        return min(after_loyalty, coupon["value"])
+
+    if coupon["type"] == "percent":
+        is_vip_bf = (
+            customer.get("tier") == "vip"
+            and normalized == "BLACKFRIDAY"
+        )
+
+        rate = 0.10 if is_vip_bf else coupon["value"]
+
+        return after_loyalty * rate
+
+    return 0.0
+
+
+def _determine_priority(
+    express: bool,
+    tier: str,
+    discounted_subtotal: float,
+    item_count: int
+) -> str:
+    if express and (tier == "vip" or discounted_subtotal >= 250.0):
+        return "URGENT"
+
+    if express or (tier == "vip" and discounted_subtotal >= 100.0):
+        return "HIGH"
+
+    if discounted_subtotal >= 50.0 or item_count >= 5:
+        return "STANDARD"
+
+    return "LOW"
 
 
 def process_order(items: list[dict], customer: dict, shipping: dict) -> dict:
     """Procesa un pedido completo: validacion, descuentos, envio, impuestos y prioridad."""
-    errors = []
     if not items:
-        return {
-            "status": "REJECTED",
-            "errors": ["El pedido no contiene productos."],
-            "subtotal": 0.0,
-            "discount": 0.0,
-            "shipping_cost": 0.0,
-            "tax": 0.0,
-            "total": 0.0,
-            "priority": "LOW",
-            "item_count": 0,
-            "status_label": format_order_status("REJECTED"),
-        }
+        return _rejected_order(["El pedido no contiene productos."])
 
     if not customer or not customer.get("id"):
-        return {
-            "status": "REJECTED",
-            "errors": ["Falta identificador de cliente."],
-            "subtotal": 0.0,
-            "discount": 0.0,
-            "shipping_cost": 0.0,
-            "tax": 0.0,
-            "total": 0.0,
-            "priority": "LOW",
-            "item_count": 0,
-            "status_label": format_order_status("REJECTED"),
-        }
+        return _rejected_order(["Falta identificador de cliente."])
 
-    # Bloque 1: Validacion de lineas, calculo de subtotal y descuentos por categoria
-    subtotal = 0.0
-    category_discount = 0.0
-    total_weight = 0.0
-    item_count = 0
-    has_fragile = False
-    has_electronics = False
-
-    for item in items:
-        if item is not None:
-            if item.get("active", True):
-                qty = item.get("quantity", 0)
-                price = item.get("unit_price", -1.0)
-                if qty > 0 and price >= 0:
-                    stock = item.get("stock")
-                    if stock is not None and qty > stock:
-                        errors.append(f"Stock insuficiente para {item.get('sku', 'UNKNOWN')}.")
-                    else:
-                        line_total = qty * price
-                        subtotal += line_total
-                        item_count += qty
-                        total_weight += item.get("weight_kg", 0.5) * qty
-                        if item.get("fragile"):
-                            has_fragile = True
-                        category = item.get("category", "other")
-                        if category == "electronics":
-                            has_electronics = True
-                        if category in CATEGORY_BULK_DISCOUNTS:
-                            rule = CATEGORY_BULK_DISCOUNTS[category]
-                            if qty >= rule["min_qty"]:
-                                if category == "books" and qty >= 10:
-                                    category_discount += line_total * (rule["rate"] + 0.05)
-                                else:
-                                    category_discount += line_total * rule["rate"]
-                else:
-                    errors.append(f"Cantidad o precio invalido en {item.get('sku', 'UNKNOWN')}.")
-            else:
-                errors.append(f"Producto inactivo: {item.get('sku', 'UNKNOWN')}.")
-        else:
-            errors.append("Linea de pedido vacia.")
+    summary, errors = _summarize_items(items, strict_validation=True)
 
     if errors:
-        return {
-            "status": "REJECTED",
-            "errors": errors,
-            "subtotal": 0.0,
-            "discount": 0.0,
-            "shipping_cost": 0.0,
-            "tax": 0.0,
-            "total": 0.0,
-            "priority": "LOW",
-            "item_count": 0,
-            "status_label": format_order_status("REJECTED"),
-        }
+        return _rejected_order(errors)
+
+    subtotal = summary["subtotal"]
+    category_discount = summary["category_discount"]
+    total_weight = summary["total_weight"]
+    item_count = summary["item_count"]
+    has_fragile = summary["has_fragile"]
+    has_electronics = summary["has_electronics"]
 
     # Bloque 2: Fidelidad del cliente y cupones promocionales
     tier = customer.get("tier", "regular")
-    after_category = subtotal - category_discount
-    loyalty_discount = 0.0
-
-    if tier in LOYALTY_DISCOUNTS:
-        if tier == "vip":
-            if subtotal >= 200.0 or (customer.get("years_active", 0) >= 3 and item_count >= 3):
-                loyalty_discount = after_category * (LOYALTY_DISCOUNTS["vip"] + 0.03)
-            else:
-                loyalty_discount = after_category * LOYALTY_DISCOUNTS["vip"]
-        elif tier == "student":
-            if customer.get("verified_student", False):
-                if has_electronics and subtotal >= 150.0:
-                    loyalty_discount = after_category * (LOYALTY_DISCOUNTS["student"] + 0.02)
-                else:
-                    loyalty_discount = after_category * LOYALTY_DISCOUNTS["student"]
-            else:
-                loyalty_discount = 0.0
-        else:
-            loyalty_discount = 0.0
-
     coupon_code = customer.get("coupon_code")
-    coupon_discount = 0.0
-    after_loyalty = after_category - loyalty_discount
-    if coupon_code:
-        normalized_code = coupon_code.upper()
-        if normalized_code in COUPON_RULES:
-            coupon = COUPON_RULES[normalized_code]
-            if subtotal >= coupon["min_subtotal"]:
-                if coupon["type"] == "percent":
-                    if not (tier == "vip" and normalized_code == "BLACKFRIDAY"):
-                        coupon_discount = after_loyalty * coupon["value"]
-                    else:
-                        coupon_discount = after_loyalty * 0.10
-                elif coupon["type"] == "flat":
-                    coupon_discount = min(after_loyalty, coupon["value"])
 
-    total_discount = round(category_discount + loyalty_discount + coupon_discount, 2)
-    discounted_subtotal = round(max(0.0, subtotal - total_discount), 2)
+    loyalty_discount = _calculate_loyalty_discount(customer, summary)
+    after_loyalty = subtotal - category_discount - loyalty_discount
+    coupon_discount = _calculate_coupon_discount(
+        customer,
+        subtotal,
+        after_loyalty,
+    )
+    total_discount = round(
+        category_discount + loyalty_discount + coupon_discount,
+        2,
+    )
+    discounted_subtotal = round(
+        max(0.0, subtotal - total_discount),
+        2,
+    )
 
     # Bloque 3: Envio, recargos de fragilidad, impuestos y prioridad logistica
     country = shipping.get("country", "ES") if shipping else "ES"
@@ -220,27 +320,27 @@ def process_order(items: list[dict], customer: dict, shipping: dict) -> dict:
     is_gift = bool(shipping.get("is_gift", False)) if shipping else False
 
     shipping_cost, tax = _calculate_shipping_and_tax(
-        discounted_subtotal,
-        total_weight,
-        item_count,
-        country,
-        express,
-        tier,
-        coupon_code,
-        is_gift,
+        {
+            "subtotal": discounted_subtotal,
+            "total_weight": total_weight,
+            "item_count": item_count,
+            "country": (country or "ES").upper(),
+            "express": express,
+            "customer_tier": tier,
+            "coupon_code": coupon_code,
+            "is_gift": is_gift,
+        }
     )
 
     if has_fragile:
         shipping_cost = round(shipping_cost + FRAGILE_HANDLING_FEE, 2)
 
-    if (express and tier == "vip") or (express and discounted_subtotal >= 250.0):
-        priority = "URGENT"
-    elif express or (tier == "vip" and discounted_subtotal >= 100.0):
-        priority = "HIGH"
-    elif discounted_subtotal >= 50.0 or item_count >= 5:
-        priority = "STANDARD"
-    else:
-        priority = "LOW"
+    priority = _determine_priority(
+        express,
+        tier,
+        discounted_subtotal,
+        item_count,
+    )
 
     total = round(discounted_subtotal + shipping_cost + tax, 2)
     return {
@@ -258,59 +358,27 @@ def process_order(items: list[dict], customer: dict, shipping: dict) -> dict:
 
 
 def calculate_quote_preview(items: list[dict], customer: dict, shipping: dict) -> dict:
-    """Calcula una estimacion rapida del pedido antes de confirmar (codigo duplicado)."""
-    subtotal = 0.0
-    category_discount = 0.0
-    item_count = 0
-    has_electronics = False
+    """Calcula una estimacion rapida del pedido reutilizando el motor de precios."""
+    summary, _ = _summarize_items(items, strict_validation=False)
 
-    if items:
-        for item in items:
-            if item is not None:
-                if item.get("active", True):
-                    qty = item.get("quantity", 0)
-                    price = item.get("unit_price", -1.0)
-                    if qty > 0 and price >= 0:
-                        line_total = qty * price
-                        subtotal += line_total
-                        item_count += qty
-                        category = item.get("category", "other")
-                        if category == "electronics":
-                            has_electronics = True
-                        if category in CATEGORY_BULK_DISCOUNTS:
-                            rule = CATEGORY_BULK_DISCOUNTS[category]
-                            if qty >= rule["min_qty"]:
-                                if category == "books" and qty >= 10:
-                                    category_discount += line_total * (rule["rate"] + 0.05)
-                                else:
-                                    category_discount += line_total * rule["rate"]
+    loyalty_discount = _calculate_loyalty_discount(customer, summary)
 
-    tier = customer.get("tier", "regular") if customer else "regular"
-    after_category = subtotal - category_discount
-    loyalty_discount = 0.0
-    if tier in LOYALTY_DISCOUNTS:
-        if tier == "vip":
-            if subtotal >= 200.0 or (customer.get("years_active", 0) >= 3 and item_count >= 3):
-                loyalty_discount = after_category * (LOYALTY_DISCOUNTS["vip"] + 0.03)
-            else:
-                loyalty_discount = after_category * LOYALTY_DISCOUNTS["vip"]
-        elif tier == "student":
-            if customer.get("verified_student", False):
-                if has_electronics and subtotal >= 150.0:
-                    loyalty_discount = after_category * (LOYALTY_DISCOUNTS["student"] + 0.02)
-                else:
-                    loyalty_discount = after_category * LOYALTY_DISCOUNTS["student"]
-
-    total_discount = round(category_discount + loyalty_discount, 2)
-    estimated_total = round(max(0.0, subtotal - total_discount), 2)
-    country = (shipping.get("country", "ES") if shipping else "ES").upper()
-    eligible_free_shipping = (
-        estimated_total >= FREE_SHIPPING_THRESHOLD and country in EU_COUNTRIES
+    total_discount = round(
+        summary["category_discount"] + loyalty_discount, 2
     )
 
+    estimated_total = round(
+        max(0.0, summary["subtotal"] - total_discount), 2
+    )
+
+    country = ((shipping or {}).get("country") or "ES").upper()
+
     return {
-        "estimated_subtotal": round(subtotal, 2),
+        "estimated_subtotal": round(summary["subtotal"], 2),
         "estimated_discount": total_discount,
         "estimated_total_before_shipping": estimated_total,
-        "eligible_for_free_shipping": eligible_free_shipping,
+        "eligible_for_free_shipping": (
+            estimated_total >= FREE_SHIPPING_THRESHOLD
+            and country in EU_COUNTRIES
+        ),
     }
